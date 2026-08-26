@@ -1076,6 +1076,7 @@ Environment="NODE_OPTIONS=--dns-result-order=ipv4first --network-family-autosele
 - [Telegram 引用消息功能](telegram-reply-quote.md) — 让 Claude 看到你在回复哪条消息
 - [用 Claude APP 远程操作 VPS](claude-app-vps-toolbox.md) — 手机上也能管理服务器
 - [让它永远不失声](claude-cli-reliability.md) — Claude CLI 对话链路的五层防护：空回复、只想不说、会话撞车、过载重试
+- [语音消息](voice-messages.md) — 听见你的声音，用声音回答你：faster-whisper 转写 + TTS 合成全链路，含防「话只听到一半」的实测 VAD 参数
 
 ---
 
@@ -1083,7 +1084,7 @@ Environment="NODE_OPTIONS=--dns-result-order=ipv4first --network-family-autosele
 
 这些功能我们还在探索和完善中：
 
-- [ ] 语音消息支持（TTS + STT）
+- [x] 语音消息支持（TTS + STT）→ 已有教程：[语音消息](voice-messages.md)
 - [x] 用 Claude APP 连接 VPS → 已有教程：[用 Claude APP 远程操作 VPS](claude-app-vps-toolbox.md)
 - [ ] 经期追踪模块
 - [ ] 共读书架（一起读书、留批注）
