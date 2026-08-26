@@ -110,7 +110,30 @@ meta: {
 
 ## 注意事项
 
-- **插件更新会覆盖修改**：这个文件在插件缓存目录里，如果插件更新到新版本，你的修改会丢失，需要重新加一次。
+- **插件更新会覆盖修改**：这个文件在插件缓存目录里，如果插件更新到新版本，你的修改会丢失，需要重新加一次。懒人可以存下面这个小脚本，每次更新后跑一下自动重打补丁（已打过会自动跳过）：
+
+  ```bash
+  #!/bin/bash
+  # repatch-telegram-quote.sh — 给最新版 telegram 插件重打引用消息补丁
+  f=$(ls -t ~/.claude/plugins/cache/claude-plugins-official/telegram/*/server.ts 2>/dev/null | head -1)
+  [ -z "$f" ] && { echo "没找到插件文件"; exit 1; }
+  grep -q "reply_to_message_id" "$f" && { echo "已打过补丁：$f"; exit 0; }
+  python3 - "$f" <<'EOF'
+  import re, sys
+  path = sys.argv[1]
+  s = open(path).read()
+  patch = """...(ctx.message?.reply_to_message ? {
+            reply_to_message_id: String(ctx.message.reply_to_message.message_id),
+            reply_to_text: ctx.message.reply_to_message.text ?? '(media)',
+          } : {}),
+          """
+  # 插在 ts: 那一行之后
+  s2, n = re.subn(r"(ts: new Date\(\(ctx\.message\?\.date \?\? 0\) \* 1000\)\.toISOString\(\),\n\s*)", r"\1" + patch, s, count=1)
+  assert n == 1, "没找到插入点，插件代码结构可能变了，请手动打补丁"
+  open(path, "w").write(s2)
+  print(f"补丁已打上：{path}")
+  EOF
+  ```
 - **只传文字引用**：如果被引用的消息是图片、语音等媒体，`reply_to_text` 会显示 `(media)`。
 - **不需要改 CLAUDE.md**：Claude 天然能理解 `reply_to_message_id` 和 `reply_to_text` 这些字段的含义，不用额外解释。
 

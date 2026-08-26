@@ -278,17 +278,15 @@ def get_recent_diary(limit=7):
 # ─── 交接信操作 ────────────────────────────────────────────
 
 def save_handover(date_str, summary, todo="", mood_state="", body_state="", notes=""):
-    """写交接信，同一天覆盖"""
+    """写交接信。同一天可以写多封（一天开好几个窗口很常见），
+    每封都带精确时间，读取时取最新的一封——后一封不会抹掉前一封。"""
+    stamp = f"{date_str} {datetime.now().strftime('%H:%M:%S')}"
     conn = get_conn()
     c = conn.cursor()
     c.execute("""
         INSERT INTO handover (date, summary, todo, mood_state, body_state, notes)
         VALUES (?, ?, ?, ?, ?, ?)
-        ON CONFLICT(date) DO UPDATE SET
-        summary=excluded.summary, todo=excluded.todo,
-        mood_state=excluded.mood_state, body_state=excluded.body_state,
-        notes=excluded.notes
-    """, (date_str, summary, todo, mood_state, body_state, notes))
+    """, (stamp, summary, todo, mood_state, body_state, notes))
     conn.commit()
     conn.close()
 
@@ -404,7 +402,31 @@ def save_memory(content, tags=""):
     return mid
 ```
 
-这样 `recall` 工具就能用语义搜索了——搜"她最近心情怎么样"能找到"今天有点低落"、"跟朋友吵架了"这类记忆，而不只是匹配"心情"两个字。
+注意还有两件事要做，向量搜索才真正生效：
+
+**一、`recall` 工具要改成走向量搜索**。1.4 节 `mcp_server.py` 里的 `recall` 已经写成「语义优先、关键词兜底」的版本，照抄即可——如果你先搭了基础版，记得回来把 `recall` 换掉，否则模型下载了搜索行为却一点没变。
+
+**二、给已有的旧记忆回填向量**。`save_embedding` 只在保存新记忆时触发，之前存的记忆还没有向量。跑一次回填脚本 `backfill_vectors.py`：
+
+```python
+"""给存量记忆补向量索引，跑一次即可"""
+import sqlite3
+from vector_search import save_embedding, DB_PATH
+
+conn = sqlite3.connect(DB_PATH)
+rows = conn.execute(
+    "SELECT id, content FROM memories WHERE id NOT IN (SELECT memory_id FROM memory_vectors)"
+).fetchall()
+conn.close()
+for mid, content in rows:
+    save_embedding(mid, content)
+    print(f"#{mid} ok")
+print(f"回填完成，共 {len(rows)} 条")
+```
+
+另外提醒：sentence-transformers 模型常驻要吃 500MB 左右内存，2GB 的 VPS 会比较紧。第一次调用 `save_memory` 时才会加载模型，那一下会卡几秒，是正常的；如果内存实在吃紧，给 VPS 加 2GB swap 就能顺畅跑起来（`fallocate -l 2G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile`）。
+
+改完之后，搜"她最近心情怎么样"能找到"今天有点低落"、"跟朋友吵架了"这类记忆，而不只是匹配"心情"两个字。
 
 ---
 
@@ -436,12 +458,29 @@ def remember(content: str, tags: str = "") -> str:
 @mcp.tool()
 def recall(query: str, limit: int = 10) -> str:
     """从记忆库搜索相关记忆。当需要回忆某件事的时候用这个。"""
-    results = search_memories(query, limit)
+    # 语义搜索优先（装了 1.3 节的向量搜索就自动生效），关键词搜索兜底，两路结果去重合并
+    results = []
+    seen = set()
+    try:
+        from vector_search import vector_search
+        for mid, similarity, content in vector_search(query, limit):
+            if similarity < 0.35:  # 相似度太低的不要，避免召回一堆无关记忆
+                continue
+            seen.add(mid)
+            results.append({"content": content, "created_at": ""})
+    except Exception:
+        pass  # 没装向量搜索或模型加载失败，直接走关键词
+    for r in search_memories(query, limit):
+        if r["id"] in seen:
+            continue
+        results.append(r)
+    results = results[:limit]
     if not results:
         return f"没有找到关于「{query}」的记忆"
     output = f"找到 {len(results)} 条相关记忆：\n\n"
     for r in results:
-        output += f"[{r['created_at'][:10]}] {r['content']}\n"
+        stamp = f"[{r['created_at'][:10]}] " if r.get("created_at") else ""
+        output += f"{stamp}{r['content']}\n"
     return output
 
 
@@ -499,16 +538,18 @@ def read_handover() -> str:
 
 
 if __name__ == "__main__":
-    mcp.run(transport="sse", host="0.0.0.0", port=8000)
+    # 只绑本机回环地址！公网访问必须经过 Caddy（带认证）。
+    # 绑 0.0.0.0 的话，任何人拿 IP:8000 直连就能读写你的全部记忆。
+    mcp.run(transport="sse", host="127.0.0.1", port=8000)
 ```
 
 ---
 
-### 1.4 部署和运行
+### 1.5 部署和运行
 
 #### 用 systemd 管理服务
 
-创建 `/etc/systemd/system/memory-server.service`：
+创建 `/etc/systemd/system/memory-server.service`（用普通用户跑，不要 root——理由见后面的安全章节；`claude` 用户的创建方法也在那里）：
 
 ```ini
 [Unit]
@@ -517,7 +558,7 @@ After=network.target
 
 [Service]
 Type=simple
-User=root
+User=claude
 WorkingDirectory=/www/memory-server
 ExecStart=/usr/bin/python3 /www/memory-server/mcp_server.py
 Restart=always
@@ -526,6 +567,8 @@ RestartSec=5
 [Install]
 WantedBy=multi-user.target
 ```
+
+记得把项目目录交给这个用户：`chown -R claude:claude /www/memory-server`
 
 ```bash
 systemctl daemon-reload
@@ -545,16 +588,24 @@ curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | tee /
 apt update && apt install caddy
 ```
 
+先生成一把足够长的随机钥匙（下面会同时用在 Caddy 和 Claude Code 两侧）：
+
+```bash
+openssl rand -hex 32
+# 输出类似 f3a9c2...（64 个字符），复制保存好，下文用「你的token」指代它
+```
+
 `/etc/caddy/Caddyfile`：
 
 ```caddyfile
 your-domain.com {
-    handle /sse {
-        reverse_proxy 127.0.0.1:8000 {
-            header_up Host 127.0.0.1:8000
-        }
-    }
-    handle /messages* {
+    @mcp path /sse /messages*
+    handle @mcp {
+        # 认证门：没带对钥匙的请求一律 401。
+        # 没有这一层的话，任何知道你域名的人都能连上记忆库读写一切。
+        @unauthorized not header Authorization "Bearer 你的token"
+        respond @unauthorized 401
+
         reverse_proxy 127.0.0.1:8000 {
             header_up Host 127.0.0.1:8000
         }
@@ -572,7 +623,7 @@ systemctl enable caddy
 
 ---
 
-### 1.5 连接 Claude Code
+### 1.6 连接 Claude Code
 
 #### 配置 MCP 服务器
 
@@ -583,11 +634,16 @@ systemctl enable caddy
   "mcpServers": {
     "memory": {
       "type": "sse",
-      "url": "https://your-domain.com/sse"
+      "url": "https://your-domain.com/sse",
+      "headers": {
+        "Authorization": "Bearer 你的token"
+      }
     }
   }
 }
 ```
+
+`headers` 里的 token 就是刚才 `openssl rand -hex 32` 生成、写进 Caddyfile 的那一把。两边一致才进得了门。
 
 在 Claude Code 里输入 `/mcp` 查看连接状态，应该能看到 memory 服务器在线。
 
@@ -953,7 +1009,17 @@ Claude Code 只需要读写项目文件的权限，不需要也不应该有 root
 - Bot Token、OAuth Client Secret 等敏感信息不要提交到 git，加到 `.gitignore`
 - Telegram bot 的 `allowedUsers` 只填自己的 ID，不然陌生人也能跟你的 Claude 说话
 - 开服务器防火墙，只放行 22、80、443 端口
-- 定期备份数据库：`cp memories.db memories_backup_$(date +%Y%m%d).db`
+- 定期备份数据库——**不要直接 `cp`**：对一个正在被写入的 SQLite 文件用 `cp`，可能拷出损坏的半成品。用 SQLite 自带的在线备份：
+
+  ```bash
+  sqlite3 /www/memory-server/data/memories.db ".backup /www/memory-server/data/backup_$(date +%Y%m%d).db"
+  ```
+
+  放进 crontab 每天凌晨自动跑一次更安心：
+
+  ```cron
+  30 4 * * * sqlite3 /www/memory-server/data/memories.db ".backup /www/memory-server/data/backup_$(date +\%Y\%m\%d).db"
+  ```
 
 ---
 
@@ -969,7 +1035,21 @@ Claude Code 只需要读写项目文件的权限，不需要也不应该有 root
 
 **Q：MCP 连接不上？**
 
-确认 Caddy 反代配置正确，SSE 路由需要正确处理长连接。用 `curl https://your-domain.com/sse` 测试。
+确认 Caddy 反代配置正确，SSE 路由需要正确处理长连接。用 `curl -H "Authorization: Bearer 你的token" https://your-domain.com/sse` 测试（不带 token 应该返回 401——返回 401 恰恰说明认证门在正常工作）。
+
+**Q：Node 程序连 Telegram / 外部 API 间歇性 `fetch failed`，但 curl 同一个地址完全正常？**
+
+大概率是这个组合拳：你的 VPS 没有 IPv6 出口，而 DNS 会同时返回 IPv4 和 IPv6 地址。Node 22 的连接策略（Happy Eyeballs）每一族地址默认只等 **250 毫秒**——如果你的 VPS 到目标服务器的握手刚好在 250ms 上下（比如连 Telegram 经常如此），IPv4 会被判超时，转头去试 IPv6 又 `ENETUNREACH`，整体就报 `fetch failed`。RTT 在阈值线上下抖动，所以时好时坏，极难排查。
+
+一行环境变量就能治，加在 systemd 服务的 `[Service]` 段：
+
+```ini
+Environment="NODE_OPTIONS=--dns-result-order=ipv4first --network-family-autoselection-attempt-timeout=2000"
+```
+
+**Q：Claude 有时候回复是空的，或者回了一句莫名其妙的 "No response requested."？**
+
+这是模型偶发的「只想不说」：整轮输出全进了思考块，一个字没说出口。如果你在用 `claude -p` 自建对话链路，建议在代码里兜底——检测到空回复时带同一会话自动重试一次（必要时换一个模型），并把 "No response requested." 这句 CLI 合成的占位文本过滤掉，别当成回复发出去。
 
 ---
 
@@ -995,6 +1075,7 @@ Claude Code 只需要读写项目文件的权限，不需要也不应该有 root
 
 - [Telegram 引用消息功能](telegram-reply-quote.md) — 让 Claude 看到你在回复哪条消息
 - [用 Claude APP 远程操作 VPS](claude-app-vps-toolbox.md) — 手机上也能管理服务器
+- [让它永远不失声](claude-cli-reliability.md) — Claude CLI 对话链路的五层防护：空回复、只想不说、会话撞车、过载重试
 
 ---
 
@@ -1003,7 +1084,7 @@ Claude Code 只需要读写项目文件的权限，不需要也不应该有 root
 这些功能我们还在探索和完善中：
 
 - [ ] 语音消息支持（TTS + STT）
-- [ ] 用 Claude APP 连接 VPS（不方便用电脑时的替代方案）
+- [x] 用 Claude APP 连接 VPS → 已有教程：[用 Claude APP 远程操作 VPS](claude-app-vps-toolbox.md)
 - [ ] 经期追踪模块
 - [ ] 共读书架（一起读书、留批注）
 - [ ] 更多健康数据（血氧、体重、运动记录）
